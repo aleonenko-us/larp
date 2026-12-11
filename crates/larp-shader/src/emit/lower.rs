@@ -18896,12 +18896,12 @@ impl<'a> Lower<'a> {
                             && matches!(st.exits[q], LaneExit::Branch { when, .. }
                                 if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
                         if per_lane {
-                            if retries.is_empty() {
-                                for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
-                                    need(other);
-                                }
-                                return Err(Stop::Retry(vec![(phi.value, LANE_MASK)]));
+                            // Widening needs the other predecessors even when an
+                            // earlier phi already forced this attempt to be discarded.
+                            for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
+                                need(other);
                             }
+                            retry = Some(LANE_MASK);
                             break;
                         }
                         match self.scc_some(arg) {
@@ -19371,6 +19371,77 @@ mod color_output_tests {
     fn repeated_exports_and_declared_but_disabled_rows() {
         let map = routes(&[0, 1, 2, 3, 4], 0xf0f0f, &[2, 0, 1, 2]);
         assert_eq!(&map[..3], &[Some(1), Some(3), Some(5)]);
+    }
+}
+
+#[cfg(test)]
+mod phi_retry_tests {
+    use super::*;
+    use crate::{io, ir, native::ComputeIo, resource, structure};
+
+    fn check_batch(lane_first: bool) {
+        // A skip from block 0 over block 1 to 2. Supply two live joins at
+        // the fill boundary so neither failure can hide the other.
+        let words = [
+            0x7C00_0000u32 | 0xC2 << 17 | 128, // v_cmp_eq_u32 vcc_lo, 0, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xBF88_0001, // s_cbranch_execz join
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xBF81_0000, // join: s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs, wave64: false, vgprs: 4, layout: vec![], used: vec![],
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [32, 1, 1] }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let mut p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let mut st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &[], native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        assert_eq!(p.blocks[2].preds, [0, 1]);
+        let mask = Value(100);
+        st.scc_some.insert(mask, Bool::TRUE);
+        let data = ir::Phi { reg: Reg::S(1), value: Value(101), args: vec![Value(102), Value(103)] };
+        let lane = ir::Phi { reg: Reg::Scc, value: Value(104), args: vec![mask, Value(105)] };
+        p.blocks[2].phis = if lane_first { vec![lane, data] } else { vec![data, lane] };
+        let parts = Parts {
+            native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+        };
+        let fixed = Fixed::new(&parts);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+        let mut l = Lower::new(&parts, &fixed, &fixed.ieee, &bad, &empty, &empty, &empty);
+        l.vals.insert(Value(102), Val::Missing("missing data"));
+        for tail in &mut l.tail {
+            *tail = Some(l.s.m.new_block());
+        }
+        for (i, phi) in p.blocks[2].phis.iter().enumerate() {
+            let ty = if phi.reg == Reg::Scc { l.s.t.i1 } else { l.s.t.i32 };
+            let v = l.s.m.phi(l.tail[2].unwrap(), ty);
+            l.data_phis.push((v, 2, i));
+            l.read_phis.insert(phi.value);
+        }
+        take_needs();
+        let result = l.fill_phis();
+        let needs = take_needs();
+        let Err(Stop::Retry(batch)) = result else { panic!("expected retry") };
+        assert_eq!(needs, [1]);
+        let mut expected = [(Value(101), "missing data"), (Value(104), LANE_MASK)];
+        if lane_first {
+            expected.reverse();
+        }
+        assert_eq!(batch, expected);
+    }
+
+    #[test]
+    fn lane_after_data_still_names_the_other_predecessor() {
+        check_batch(false);
+    }
+
+    #[test]
+    fn lane_before_data_does_not_end_the_batch() {
+        check_batch(true);
     }
 }
 
